@@ -32,7 +32,8 @@ after every test). The real-data performance numbers are in sections 3 and 4.
 ## 2. Full automated test suite
 Command: `cd backend; .\.venv\Scripts\python.exe -m pytest -q` → **299 passed, 0 failed** (19 Nov 2026, after the review fixes: 101 unit + 198 integration; plus 14 frontend
 Vitest tests; the same suite runs in GitHub Actions before every image build). Unit / integration split, TDD cycles and coverage: see [TESTING.md](TESTING.md).
-Earlier run: 245 passed, 0 failed (2 Nov 2026).
+Latest run (1 Dec 2026, full audit): **334 passed, 0 failed** (126 unit + 208 integration, 1 min 50 s) plus 14 frontend Vitest tests; `alembic check` reports no drift; `pip-audit` and `npm audit` report no known vulnerabilities.
+Earlier runs: 299 passed (19 Nov 2026), 245 passed (2 Nov 2026).
 The table below is the original breakdown; new files since: test_auth_sessions.py, test_review_fixes.py, test_job_boards.py,
 test_chat.py (Team Chat, 8), test_agency_audit.py (agency SQA audit fixes, 16).
 
