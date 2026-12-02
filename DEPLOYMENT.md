@@ -27,11 +27,25 @@ The website's Content-Security-Policy only allows connections to its own API (`f
 ## Deploying changes
 1. `git push` → GitHub Actions builds `ghcr.io/zainatif90/fitwork:latest` (workflow `Build image`).
 2. Trigger a Render deploy (dashboard → Manual Deploy, or `POST /v1/services/<id>/deploys` with the Render API key).
-3. Website changes: build with the API address and deploy to Firebase:
+3. Website changes: build with the API address, publish the built files to the CDN folder, then deploy to Firebase.
+   Firebase Hosting was measured at about 1 KB/s from a Pakistani connection (a cold page load took over a minute),
+   so the page `index.html` comes from Firebase but all its JS/CSS (and the narrator voices) load from the jsDelivr
+   CDN, which mirrors the `site/` folder of our public GitHub repo (`VITE_ASSET_BASE`). The CSP in `firebase.json`
+   allows `https://cdn.jsdelivr.net`. Order matters: the files must be on GitHub and on the CDN BEFORE Firebase serves
+   the new `index.html`.
    ```powershell
-   cd frontend; $env:VITE_API_BASE="https://fitwork-api-zain2026.onrender.com/api"; npm run build; cd ..
+   cd frontend
+   $env:VITE_API_BASE="https://fitwork-api-zain2026.onrender.com/api"
+   $env:VITE_ASSET_BASE="https://cdn.jsdelivr.net/gh/zainatif90/fitwork@main/site/"
+   npm run build; cd ..
+   Remove-Item -Recurse -Force site; New-Item -ItemType Directory site | Out-Null
+   Copy-Item frontend\dist\assets site\assets -Recurse; Copy-Item frontend\dist\favicon.svg site\favicon.svg
+   git add -A; git commit -m "Website build"; git push
+   # wait until every file answers 200 on https://cdn.jsdelivr.net/gh/zainatif90/fitwork@main/site/assets/<file>
+   # (if one is 404, purge it: https://purge.jsdelivr.net/gh/zainatif90/fitwork@main/site/assets/<file>)
    $env:GOOGLE_CLOUD_QUOTA_PROJECT="fitwork-zain2026"; firebase deploy --only hosting --project fitwork-zain2026
    ```
+   Rollback to Firebase-only hosting: build WITHOUT `VITE_ASSET_BASE` and deploy.
 Migrations run automatically on every backend start (`alembic upgrade head`).
 
 ## Production settings (Render environment; secrets are never in git)
