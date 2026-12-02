@@ -24,6 +24,27 @@ const LANG_KEY = "fitwork.story.lang";
 const reducedMotion = () => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const audioUrl = (lang: Lang, i: number) => `/story/${lang}/${String(i).padStart(2, "0")}-${SCENES[i].id}.mp3`;
 
+/*
+ * Narration files are downloaded completely (as blobs) BEFORE they are played. Streaming a file over a slow or
+ * unstable connection makes the voice stutter or stop while the music (made in the browser) keeps going.
+ * The promise is cached per file, so the background pre-download and the player share one request.
+ * Resolves to null when the download fails; the player then falls back to streaming the normal URL.
+ */
+const voiceCache = new Map<string, Promise<string | null>>();
+function getVoice(lang: Lang, i: number): Promise<string | null> {
+  const url = audioUrl(lang, i);
+  let p = voiceCache.get(url);
+  if (!p) {
+    p = fetch(url)
+      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+      .then((b) => URL.createObjectURL(b))
+      .catch(() => { voiceCache.delete(url); return null; }); // failed: allow a retry next time
+    voiceCache.set(url, p);
+  }
+  return p;
+}
+const VOICE_WAIT_MS = 20000; // never wait longer than this for one voice file
+
 function loadUrduFont(): void {
   if (document.getElementById("urdu-font")) return;
   const link = document.createElement("link");
@@ -43,6 +64,7 @@ export function StoryPlayer() {
   const [voiceOn, setVoiceOn] = useState(true);
   const [musicOn, setMusicOn] = useState(true);
   const [run, setRun] = useState(0); // changes on every (re)start, so a scene replays from its beginning
+  const [voiceWait, setVoiceWait] = useState(false); // true while this scene's narration is still downloading
 
   const scene = SCENES[index];
   const text = scene[lang];
@@ -77,7 +99,6 @@ export function StoryPlayer() {
   };
 
   const audio = useRef<HTMLAudioElement | null>(null);
-  const preload = useRef<HTMLAudioElement | null>(null);
   const music = useRef<StoryMusic | null>(null);
   const barDone = useRef(false);
   const voiceDone = useRef(false);
@@ -104,20 +125,39 @@ export function StoryPlayer() {
     voiceDone.current = false;
   }, [index, run, lang]);
 
-  // Narrator: load this scene's voice, play it while the story plays
+  // Download the whole story's narration in the background, in order (starts while the user is still on the
+  // "choose language" screen), so scenes do not have to wait for the network
   useEffect(() => {
-    if (!audio.current) {
-      audio.current = new Audio();
-      audio.current.preload = "auto";
-    }
+    let alive = true;
+    void (async () => {
+      for (let i = 0; i < SCENES.length && alive; i++) await getVoice(lang, i);
+    })();
+    return () => { alive = false; };
+  }, [lang]);
+
+  // Narrator: wait until this scene's voice is downloaded, then play it with the story
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  useEffect(() => {
+    if (!audio.current) audio.current = new Audio();
     const a = audio.current;
     a.onended = () => { voiceDone.current = true; maybeAdvance(); };
-    if (!started || !voiceOn) { a.pause(); return; }
-    a.src = audioUrl(lang, index);
-    a.currentTime = 0;
-    // fetch the next scene's voice in the background so there is no gap
-    if (index + 1 < SCENES.length) { preload.current = new Audio(audioUrl(lang, index + 1)); preload.current.preload = "auto"; }
-    if (!paused) void a.play().catch(() => undefined);
+    if (!started || !voiceOn) { a.pause(); setVoiceWait(false); return; }
+    let alive = true;
+    a.pause();
+    setVoiceWait(true); // the scene (animation + progress bar) holds until the voice is ready
+    const timeout = new Promise<null>((res) => setTimeout(() => res(null), VOICE_WAIT_MS));
+    void Promise.race([getVoice(lang, index), timeout]).then((blobUrl) => {
+      if (!alive) return;
+      const direct = audioUrl(lang, index);
+      // if the downloaded copy cannot be played (e.g. blocked), stream the normal file instead
+      a.onerror = () => { if (!a.src.endsWith(direct)) { a.src = direct; if (!pausedRef.current) void a.play().catch(() => undefined); } };
+      a.src = blobUrl ?? direct;
+      a.currentTime = 0;
+      setVoiceWait(false);
+      if (!pausedRef.current) void a.play().catch(() => undefined);
+    });
+    return () => { alive = false; };
     // (play/pause is handled in the next effect, so pausing does not restart the voice)
   }, [started, voiceOn, lang, index, run, maybeAdvance]);
 
@@ -128,10 +168,10 @@ export function StoryPlayer() {
       a?.pause();
       music.current?.pause();
     } else if (started) {
-      if (a && voiceOn && !voiceDone.current && a.src) void a.play().catch(() => undefined);
+      if (a && voiceOn && !voiceWait && !voiceDone.current && a.src) void a.play().catch(() => undefined);
       music.current?.resume();
     }
-  }, [paused, started, voiceOn]);
+  }, [paused, started, voiceOn, voiceWait]);
 
   // Voice switched off mid-scene: do not wait for it any more
   useEffect(() => { if (!voiceOn) maybeAdvance(); }, [voiceOn, maybeAdvance]);
@@ -202,7 +242,7 @@ export function StoryPlayer() {
                 <span
                   key={`${run}-${lang}-${voiceOn}`}
                   className="block h-full w-full origin-left bg-brand-gradient"
-                  style={{ animation: reducedMotion() ? "none" : `st-grow ${sceneSeconds}s linear both`, animationPlayState: paused ? "paused" : "running" }}
+                  style={{ animation: reducedMotion() ? "none" : `st-grow ${sceneSeconds}s linear both`, animationPlayState: paused || voiceWait ? "paused" : "running" }}
                   onAnimationEnd={() => { barDone.current = true; maybeAdvance(); }}
                 />
               )}
@@ -212,9 +252,14 @@ export function StoryPlayer() {
       </div>
 
       <div className="relative">
-        <Stage paused={paused || !started} k={k} maxHeight={full ? viewH - 190 : undefined}>
+        <Stage paused={paused || !started || voiceWait} k={k} maxHeight={full ? viewH - 190 : undefined}>
           <div key={`${index}-${run}-${lang}`} className="absolute inset-0">{visual.render()}</div>
         </Stage>
+        {started && voiceWait && !paused && (
+          <p className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white" role="status">
+            Loading the narrator's voice…
+          </p>
+        )}
         {!started && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-5 rounded-3xl bg-[#1c0a24]/80 p-6 text-center text-white">
             <p className="font-display text-2xl font-extrabold sm:text-4xl">How FitWork works</p>
