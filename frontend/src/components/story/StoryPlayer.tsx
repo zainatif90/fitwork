@@ -31,19 +31,45 @@ const audioUrl = (lang: Lang, i: number) => `/story/${lang}/${String(i).padStart
  * Resolves to null when the download fails; the player then falls back to streaming the normal URL.
  */
 const voiceCache = new Map<string, Promise<string | null>>();
+
+/*
+ * Where the voice files come from. Firebase Hosting can be very slow on some networks (measured about 1 KB/s from a
+ * Pakistani connection), so the files are served from the jsDelivr CDN (it mirrors our public GitHub repo, and was
+ * measured about 50x faster there). The same-origin copy is the fallback. In development only the local copy is used.
+ */
+const CDN_STORY = "https://cdn.jsdelivr.net/gh/zainatif90/fitwork@main/frontend/public";
+const voiceSources = (lang: Lang, i: number): string[] =>
+  import.meta.env.DEV ? [audioUrl(lang, i)] : [CDN_STORY + audioUrl(lang, i), audioUrl(lang, i)];
+
+/** Download one file completely, giving up after ms milliseconds. */
+async function fetchBlob(url: string, ms: number): Promise<Blob> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) throw new Error(String(r.status));
+    return await r.blob();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function getVoice(lang: Lang, i: number): Promise<string | null> {
-  const url = audioUrl(lang, i);
-  let p = voiceCache.get(url);
+  const key = audioUrl(lang, i);
+  let p = voiceCache.get(key);
   if (!p) {
-    p = fetch(url)
-      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
-      .then((b) => URL.createObjectURL(b))
-      .catch(() => { voiceCache.delete(url); return null; }); // failed: allow a retry next time
-    voiceCache.set(url, p);
+    p = (async () => {
+      for (const url of voiceSources(lang, i)) {
+        try { return URL.createObjectURL(await fetchBlob(url, 12000)); } catch { /* try the next source */ }
+      }
+      voiceCache.delete(key); // failed: allow a retry next time
+      return null;
+    })();
+    voiceCache.set(key, p);
   }
   return p;
 }
-const VOICE_WAIT_MS = 20000; // never wait longer than this for one voice file
+const VOICE_WAIT_MS = 8000; // never hold a scene longer than this for its voice (then it streams instead)
 
 function loadUrduFont(): void {
   if (document.getElementById("urdu-font")) return;
@@ -127,11 +153,20 @@ export function StoryPlayer() {
 
   // Download the whole story's narration in the background, in order (starts while the user is still on the
   // "choose language" screen), so scenes do not have to wait for the network
+  const [voicesReady, setVoicesReady] = useState(0); // how many of the story's voice files are downloaded
   useEffect(() => {
     let alive = true;
-    void (async () => {
-      for (let i = 0; i < SCENES.length && alive; i++) await getVoice(lang, i);
-    })();
+    setVoicesReady(0);
+    let next = 0;
+    // three downloads at a time, earliest scenes first
+    const worker = async () => {
+      while (alive && next < SCENES.length) {
+        const i = next++;
+        const ok = await getVoice(lang, i);
+        if (alive && ok) setVoicesReady((n) => n + 1);
+      }
+    };
+    void Promise.all([worker(), worker(), worker()]);
     return () => { alive = false; };
   }, [lang]);
 
@@ -149,7 +184,7 @@ export function StoryPlayer() {
     const timeout = new Promise<null>((res) => setTimeout(() => res(null), VOICE_WAIT_MS));
     void Promise.race([getVoice(lang, index), timeout]).then((blobUrl) => {
       if (!alive) return;
-      const direct = audioUrl(lang, index);
+      const direct = voiceSources(lang, index)[0];
       // if the downloaded copy cannot be played (e.g. blocked), stream the normal file instead
       a.onerror = () => { if (!a.src.endsWith(direct)) { a.src = direct; if (!pausedRef.current) void a.play().catch(() => undefined); } };
       a.src = blobUrl ?? direct;
@@ -264,6 +299,9 @@ export function StoryPlayer() {
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-5 rounded-3xl bg-[#1c0a24]/80 p-6 text-center text-white">
             <p className="font-display text-2xl font-extrabold sm:text-4xl">How FitWork works</p>
             <p className="max-w-md text-sm text-white/75">A 3-minute story with a narrator and music. Choose your language:</p>
+            <p className="text-xs text-white/60" role="status">
+              {voicesReady >= SCENES.length ? "Narration ready ✓" : `Preparing the narration… ${voicesReady} of ${SCENES.length}`}
+            </p>
             <div className="inline-flex rounded-2xl bg-white/10 p-1 ring-1 ring-white/20">
               {(["en", "ur"] as Lang[]).map((l) => (
                 <button key={l} onClick={() => chooseLang(l)}
